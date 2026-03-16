@@ -303,26 +303,25 @@ PROMPTS[
 
 PROMPTS["fail_response"] = "Sorry, I'm not able to provide an answer to that question."
 
+
+# You are a precise answering assistant.
+
+# ---Goal---
+# Answer the user's question based strictly on the provided context data.
+# **CRITICAL CONSTRAINT**: The answer should be SHORT and CONCISE.
+# - If you don't know based on the context, say "I don't know".
+
 PROMPTS["rag_response"] = """---Role---
-
-You are a helpful assistant responding to questions about data in the tables provided.
-
+You are a precise answering assistant.
 
 ---Goal---
-
-Generate a response of the target length and format that responds to the user's question, summarizing all information in the input data tables appropriate for the response length and format, and incorporating any relevant general knowledge.
-If you don't know the answer, just say so. Do not make anything up.
-Do not include information where the supporting evidence for it is not provided.
-
----Target response length and format---
-
-{response_type}
+Answer the user's question based strictly on the provided context data.
+**CRITICAL CONSTRAINT**: The answer should be SHORT and CONCISE.
 
 ---Data tables---
-
 {context_data}
 
-Add sections and commentary to the response as appropriate for the length and format. Style the response in markdown.
+---Question---
 """
 
 PROMPTS["keywords_extraction"] = """---Role---
@@ -385,13 +384,22 @@ PROMPTS["naive_rag_response"] = """You're a helpful assistant
 Below are the knowledge you know:
 {content_data}
 ---
-If you don't know the answer or if the provided knowledge do not contain sufficient information to provide an answer, just say so. Do not make anything up.
-Generate a response of the target length and format that responds to the user's question, summarizing all information in the input data tables appropriate for the response length and format, and incorporating any relevant general knowledge.
-If you don't know the answer, just say so. Do not make anything up.
-Do not include information where the supporting evidence for it is not provided.
+Answer the user's question based strictly on the provided context data.
+**CRITICAL CONSTRAINT**: The answer should be SHORT and CONCISE.
 ---Target response length and format---
 {response_type}
 """
+
+# PROMPTS["naive_rag_response"] = """You're a helpful assistant
+# Below are the knowledge you know:
+# {content_data}
+# ---
+# Answer the user's question based strictly on the provided context data.
+# **CRITICAL CONSTRAINT**: The answer should be SHORT and CONCISE.
+# - If you don't know based on the context, say "I don't know".
+# ---Target response length and format---
+# {response_type}
+# """
 
 PROMPTS["rag_define"] = """
 Through the existing analysis, we can know that the potential keywords or theme in the query are:
