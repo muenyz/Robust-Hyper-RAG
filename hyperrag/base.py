@@ -26,6 +26,8 @@ class QueryParam:
     max_token_for_relation_context: int = 1600
     # return type
     return_type: Literal["json", "text"] = "text"
+    # Top-k chunks used for early defense precheck
+    precheck_top_k: int = 15
 
 
 @dataclass

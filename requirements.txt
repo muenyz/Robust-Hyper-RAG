@@ -9,3 +9,5 @@ tiktoken
 xxhash
 hypergraph-db
 ragdefender
+sentence-transformers
+torch

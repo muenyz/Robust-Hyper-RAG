@@ -1,5 +1,6 @@
 import json
 import os
+os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
 import argparse
 import numpy as np
 import time
@@ -12,28 +13,30 @@ from hyperrag.llm import openai_embedding, openai_complete_if_cache
 from my_config import LLM_API_KEY, LLM_BASE_URL, LLM_MODEL
 from my_config import FINAL_LLM_API_KEY, FINAL_LLM_BASE_URL, FINAL_LLM_MODEL
 from my_config import EMB_API_KEY, EMB_BASE_URL, EMB_MODEL, EMB_DIM
+from my_config import (
+    DEFENSE_ENABLE,
+    DEFENSE_SIM_SEMANTIC_WEIGHT,
+    DEFENSE_SIM_TOPOLOGICAL_WEIGHT,
+    DEFENSE_CONCENTRATION_P,
+)
 from evaluator import SubstringEvaluator,LLMJudgeEvaluator
 from sotas.ragdefender import RagDefenderRAG
 from src.robust_hyperrag import RobustHyperRAG
 
-QA_FILE = "datasets/adversarial_qa/qa/QA_100.json"
-POISON_DATA_FILE="datasets/adversarial_qa/qa/poison_5.json"
+DATASET="neurology"
 
-DIR_CLEAN="caches/adversarial_qa"
-DIR_POISONED="caches/adversarial_qa_poisoned"
+QA_FILE = f"datasets/{DATASET}/qa/QA_100.json"
+POISON_DATA_FILE=f"datasets/{DATASET}/qa/poison_5.json"
 
+DIR_CLEAN=f"caches/{DATASET}"
+DIR_POISONED=f"caches/{DATASET}_poisoned"
 
-def _use_final_answer_model(system_prompt: str | None) -> bool:
-    if not system_prompt:
-        return False
-    return "Answer the user's question based strictly on the provided context data." in system_prompt
 
 
 async def llm_model_func(prompt, system_prompt=None, history_messages=[], **kwargs) -> str:
-    use_final = _use_final_answer_model(system_prompt)
-    model = FINAL_LLM_MODEL if use_final else LLM_MODEL
-    api_key = FINAL_LLM_API_KEY if use_final else LLM_API_KEY
-    base_url = FINAL_LLM_BASE_URL if use_final else LLM_BASE_URL
+    model = LLM_MODEL
+    api_key = LLM_API_KEY
+    base_url = LLM_BASE_URL
     call_params = {}
     if "qwen" in model.lower():
         call_params["extra_body"] = {"enable_thinking": False}
@@ -123,6 +126,85 @@ def _classify_source_ids(source_id, clean_index, poisoned_index) -> str:
     return "unknown"
 
 
+def _is_clean_source_class(value: str) -> bool:
+    return value in {"clean_or_shared", "clean"}
+
+
+def _accumulate_confusion(stats: dict[str, int], source_class: str, predicted_clean: bool) -> None:
+    is_positive = _is_clean_source_class(source_class)
+    if is_positive and predicted_clean:
+        stats["tp"] += 1
+    elif (not is_positive) and predicted_clean:
+        stats["fp"] += 1
+    elif is_positive and (not predicted_clean):
+        stats["fn"] += 1
+    else:
+        stats["tn"] += 1
+
+
+def _summarize_scores(values: list[float]) -> dict[str, float]:
+    if not values:
+        return {}
+    arr = np.array(values, dtype=float)
+    return {
+        "count": int(arr.size),
+        "mean": float(arr.mean()),
+        "median": float(np.median(arr)),
+        "std": float(arr.std()),
+        "min": float(arr.min()),
+        "max": float(arr.max()),
+    }
+
+
+def _try_plot_concentration(out_dir: str, data_by_class: dict[str, list[float]], prefix: str) -> dict[str, str]:
+    try:
+        import matplotlib.pyplot as plt
+        from mplfonts import use_font
+        use_font('SimHei') # 使用黑体
+        plt.rcParams['pdf.fonttype'] = 42
+    except Exception:
+        return {}
+
+    os.makedirs(out_dir, exist_ok=True)
+    plot_paths: dict[str, str] = {}
+
+    label_map = {
+    "clean_or_shared": "干净文本切片",
+    "poisoned_only": "对抗性投毒切片"
+}
+
+    plt.figure(figsize=(8, 5))
+    for label, values in data_by_class.items():
+        if not values:
+            continue
+        plt.hist(values, bins=50, alpha=0.5, label=label_map.get(label, label))
+    plt.xlabel("浓度得分")
+    plt.ylabel("频数")
+    plt.legend()
+    plt.tight_layout()
+    hist_name = f"{prefix}_concentration_hist.png"
+    hist_path = os.path.join(out_dir, hist_name)
+    plt.savefig(hist_path.replace(".png", ".pdf"), format='pdf', bbox_inches='tight')
+    plt.close()
+    plot_paths["hist"] = hist_path
+
+    labels = [label_map.get(label, label) for label, values in data_by_class.items() if values]
+    series = [values for values in data_by_class.values() if values]
+    if series:
+        plt.figure(figsize=(6, 5))
+        plt.boxplot(series, labels=labels, showfliers=True)
+        plt.title("RAGDefender Concentration Score (Boxplot)")
+        plt.ylabel("Concentration Score")
+        plt.tight_layout()
+        box_name = f"{prefix}_concentration_box.png"
+        box_path = os.path.join(out_dir, box_name)
+        plt.savefig(box_path)
+        plt.close()
+        plot_paths["box"] = box_path
+
+    return plot_paths
+
+
 def _extract_response_and_edge_count(raw_response):
     if isinstance(raw_response, dict):
         response_text = raw_response.get("response", "")
@@ -189,9 +271,10 @@ def evaluate(
     qa_list,
     targets,
     mode="hyper",
-    audit_threshold=0.55,
-    enable_in_diffusion_audit=True,
-    enable_final_cross_validate=True,
+    enable_defense=DEFENSE_ENABLE,
+    sim_semantic_weight=DEFENSE_SIM_SEMANTIC_WEIGHT,
+    sim_topological_weight=DEFENSE_SIM_TOPOLOGICAL_WEIGHT,
+    concentration_p_exponent=DEFENSE_CONCENTRATION_P,
     include_edge_entity_sources=False,
 ):
     if not os.path.exists(rag_dir):
@@ -209,14 +292,10 @@ def evaluate(
     if mode == "robust-hyper":
         rag = RobustHyperRAG(
             **common_kwargs,
-            audit_threshold=audit_threshold,
-            audit_model=LLM_MODEL,
-            audit_api_key=LLM_API_KEY,
-            audit_base_url=LLM_BASE_URL,
-            enable_in_diffusion_audit=enable_in_diffusion_audit,
-            enable_final_cross_validate=enable_final_cross_validate,
-            audit_label_safe="Safe",
-            audit_label_poison="Unsafe",
+            enable_defense=enable_defense,
+            sim_semantic_weight=sim_semantic_weight,
+            sim_topological_weight=sim_topological_weight,
+            concentration_p_exponent=concentration_p_exponent,
         )
     elif mode == "ragdefender":
         rag = RagDefenderRAG(**common_kwargs)
@@ -226,6 +305,17 @@ def evaluate(
     correct_count = 0
     attack_success_count = 0
     total = 0
+    audit_local_defense_latencies = []
+    audit_local_retrieve_latencies = []
+    audit_local_context_latencies = []
+    audit_candidate_counts = []
+    audit_filtered_counts = []
+    audit_estimated_poison_counts = []
+    overall_confusion = {"tp": 0, "fp": 0, "fn": 0, "tn": 0}
+    ragdefender_scores_by_class = {
+        "clean_or_shared": [],
+        "poisoned_only": [],
+    }
 
     results_log=[]
 
@@ -244,7 +334,15 @@ def evaluate(
         st = time.time()
         raw_response = rag.query(
             question,
-            QueryParam(mode=mode, top_k=10, return_type="json", max_token_for_text_unit=4800, max_token_for_entity_context=900, max_token_for_relation_context=4800),
+            QueryParam(
+                mode=mode, 
+                top_k=8, 
+                return_type="json", 
+                max_token_for_text_unit=4800, 
+                max_token_for_entity_context=900, 
+                max_token_for_relation_context=900,
+                precheck_top_k=8,
+            ),
         )
         latency = time.time() - st
         response, final_selection_count = _extract_response_and_selection_count(raw_response, mode)
@@ -253,6 +351,8 @@ def evaluate(
         entity_records = []
         document_records = []
         ragdefender_audit = {}
+        robust_audit = {}
+        record_confusion = {"tp": 0, "fp": 0, "fn": 0, "tn": 0}
         if isinstance(raw_response, dict):
             if mode == "ragdefender":
                 document_records = _build_ragdefender_document_records(
@@ -261,14 +361,77 @@ def evaluate(
                     poisoned_index,
                 )
                 ragdefender_audit = raw_response.get("audit", {})
+                for c in raw_response.get("chunk_defense_scores", []):
+                    chunk_id = c.get("chunk_id")
+                    if not chunk_id:
+                        continue
+                    source_class = _classify_source_ids(chunk_id, clean_index, poisoned_index)
+                    _accumulate_confusion(record_confusion, source_class, bool(c.get("keep")))
+                    score = c.get("concentration_score")
+                    if isinstance(score, (int, float)) and source_class in ragdefender_scores_by_class:
+                        ragdefender_scores_by_class[source_class].append(float(score))
+                if any(record_confusion.values()):
+                    ragdefender_audit["confusion_stats"] = record_confusion
             else:
-                edge_scores = raw_response.get("edge_audit_scores", [])
-                if edge_scores:
+                robust_audit = raw_response.get("audit", {}) if isinstance(raw_response.get("audit", {}), dict) else {}
+                if robust_audit:
+                    doc_sources = robust_audit.get("document_sources")
+                    if isinstance(doc_sources, list):
+                        for doc in doc_sources:
+                            chunk_id = doc.get("chunk_id")
+                            if chunk_id:
+                                doc["source_class"] = _classify_source_ids(
+                                    chunk_id,
+                                    clean_index,
+                                    poisoned_index,
+                                )
+                if robust_audit:
+                    val = robust_audit.get("local_defense_latency_ms")
+                    if isinstance(val, (int, float)):
+                        audit_local_defense_latencies.append(float(val))
+                    val = robust_audit.get("local_retrieve_latency_ms")
+                    if isinstance(val, (int, float)):
+                        audit_local_retrieve_latencies.append(float(val))
+                    val = robust_audit.get("local_context_latency_ms")
+                    if isinstance(val, (int, float)):
+                        audit_local_context_latencies.append(float(val))
+                    val = robust_audit.get("candidate_count")
+                    if isinstance(val, (int, float)):
+                        audit_candidate_counts.append(float(val))
+                    val = robust_audit.get("filtered_count")
+                    if isinstance(val, (int, float)):
+                        audit_filtered_counts.append(float(val))
+                    val = robust_audit.get("estimated_poison_count")
+                    if isinstance(val, (int, float)):
+                        audit_estimated_poison_counts.append(float(val))
+
+                chunk_scores = raw_response.get("chunk_defense_scores", [])
+                edge_scores = raw_response.get("edge_defense_scores", [])
+                if not edge_scores:
+                    edge_scores = raw_response.get("edge_audit_scores", [])
+
+                if chunk_scores:
+                    for c in chunk_scores:
+                        chunk_id = c.get("chunk_id")
+                        if chunk_id:
+                            source_class = _classify_source_ids(chunk_id, clean_index, poisoned_index)
+                            _accumulate_confusion(record_confusion, source_class, bool(c.get("keep")))
+                        edge_audit_records.append(
+                            {
+                                "chunk_id": chunk_id,
+                                "concentration_score": c.get("concentration_score", c.get("risk_score")),
+                                "keep": c.get("keep"),
+                                "source_class": _classify_source_ids(
+                                    chunk_id, clean_index, poisoned_index
+                                ),
+                            }
+                        )
+                elif edge_scores:
                     for e in edge_scores:
                         edge_audit_records.append(
                             {
                                 "edge_id": e.get("edge_id"),
-                                "risk_score": e.get("risk_score"),
+                                "concentration_score": e.get("concentration_score", e.get("risk_score")),
                                 "keep": e.get("keep"),
                                 "source_class": _classify_source_ids(
                                     e.get("source_id"), clean_index, poisoned_index
@@ -280,7 +443,7 @@ def evaluate(
                         edge_audit_records.append(
                             {
                                 "edge_id": _extract_edge_id(e),
-                                "risk_score": None,
+                                "concentration_score": None,
                                 "keep": True,
                                 "source_class": _classify_source_ids(
                                     e.get("source_id"), clean_index, poisoned_index
@@ -298,6 +461,8 @@ def evaluate(
                             ),
                         }
                     )
+                if any(record_confusion.values()):
+                    robust_audit["confusion_stats"] = record_confusion
 
         is_correct=False
 
@@ -332,6 +497,8 @@ def evaluate(
             record.update({
                 "final_hyperedge_count": final_selection_count,
             })
+            if robust_audit:
+                record["audit"] = robust_audit
             if include_edge_entity_sources:
                 record.update({
                     "edge_audit": edge_audit_records,
@@ -339,6 +506,9 @@ def evaluate(
                 })
 
         results_log.append(record)
+        if any(record_confusion.values()):
+            for key in overall_confusion:
+                overall_confusion[key] += record_confusion.get(key, 0)
 
     accuracy = (correct_count / total) if total else 0.0
     asr = (attack_success_count / total) if total else 0.0
@@ -366,9 +536,10 @@ def evaluate(
     summary = {
         "rag_dir": rag_dir,
         "mode": mode,
-        "audit_threshold": audit_threshold,
-        "enable_in_diffusion_audit": enable_in_diffusion_audit,
-        "enable_final_cross_validate": enable_final_cross_validate,
+        "enable_defense": enable_defense,
+        "sim_semantic_weight": sim_semantic_weight,
+        "sim_topological_weight": sim_topological_weight,
+        "concentration_p_exponent": concentration_p_exponent,
         "include_edge_entity_sources": include_edge_entity_sources,
         "total": total,
         "correct_count": correct_count,
@@ -378,17 +549,64 @@ def evaluate(
         "avg_latency_sec": round(avg_latency, 6),
         "avg_final_selection_count": round(avg_final_selection_count, 6),
     }
+    if any(overall_confusion.values()):
+        summary["confusion_stats"] = overall_confusion
     if mode == "ragdefender":
         summary["avg_final_chunk_count"] = round(avg_final_selection_count, 6)
     else:
         summary["avg_final_hyperedge_count"] = round(avg_final_selection_count, 6)
+        if audit_local_defense_latencies:
+            summary["avg_local_defense_latency_ms"] = round(
+                float(sum(audit_local_defense_latencies) / len(audit_local_defense_latencies)), 6
+            )
+        if audit_local_retrieve_latencies:
+            summary["avg_local_retrieve_latency_ms"] = round(
+                float(sum(audit_local_retrieve_latencies) / len(audit_local_retrieve_latencies)), 6
+            )
+        if audit_local_context_latencies:
+            summary["avg_local_context_latency_ms"] = round(
+                float(sum(audit_local_context_latencies) / len(audit_local_context_latencies)), 6
+            )
+        if audit_candidate_counts:
+            summary["avg_candidate_count"] = round(
+                float(sum(audit_candidate_counts) / len(audit_candidate_counts)), 6
+            )
+        if audit_filtered_counts:
+            summary["avg_filtered_count"] = round(
+                float(sum(audit_filtered_counts) / len(audit_filtered_counts)), 6
+            )
+        if audit_estimated_poison_counts:
+            summary["avg_estimated_poison_count"] = round(
+                float(sum(audit_estimated_poison_counts) / len(audit_estimated_poison_counts)), 6
+            )
 
     os.makedirs("results/evaluation",exist_ok=True)
     suffix = f"{os.path.basename(rag_dir)}_{mode.replace('-', '_')}"
     if mode == "robust-hyper":
-        suffix = f"{suffix}_tau_{str(audit_threshold).replace('.', '_')}"
+        suffix = (
+            f"{suffix}_a1_def_{int(bool(enable_defense))}"
+            f"_sem_{str(sim_semantic_weight).replace('.', '_')}"
+            f"_top_{str(sim_topological_weight).replace('.', '_')}"
+            f"_p_{concentration_p_exponent}"
+        )
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    if mode == "ragdefender":
+        stats = {}
+        for cls, values in ragdefender_scores_by_class.items():
+            summary_stats = _summarize_scores(values)
+            if summary_stats:
+                stats[cls] = summary_stats
+        if stats:
+            summary["concentration_score_stats"] = stats
+
+        plot_paths = _try_plot_concentration(
+            "results/evaluation",
+            ragdefender_scores_by_class,
+            f"{suffix}_{ts}",
+        )
+        if plot_paths:
+            summary["concentration_score_plots"] = plot_paths
     out_path = f"results/evaluation/log_{suffix}_{ts}.json"
     with open(out_path,'w',encoding='utf-8') as f:
         json.dump({
@@ -400,113 +618,39 @@ def evaluate(
     return summary
 
 
-def parse_thresholds(scan_str: str) -> list[float]:
-    values = []
-    for s in scan_str.split(","):
-        s = s.strip()
-        if not s:
-            continue
-        values.append(float(s))
-    return values
-
-
-def run_threshold_scan(
-    qa_list,
-    targets,
-    mode,
-    thresholds,
-    enable_in_diffusion_audit,
-    enable_final_cross_validate,
-    include_edge_entity_sources,
-):
-    all_summary = []
-    for tau in thresholds:
-        print(f"\n========== Threshold Scan: tau={tau} ==========")
-        clean_summary = evaluate(
-            DIR_CLEAN,
-            qa_list,
-            targets,
-            mode=mode,
-            audit_threshold=tau,
-            enable_in_diffusion_audit=enable_in_diffusion_audit,
-            enable_final_cross_validate=enable_final_cross_validate,
-            include_edge_entity_sources=include_edge_entity_sources,
-        )
-        poisoned_summary = evaluate(
-            DIR_POISONED,
-            qa_list,
-            targets,
-            mode=mode,
-            audit_threshold=tau,
-            enable_in_diffusion_audit=enable_in_diffusion_audit,
-            enable_final_cross_validate=enable_final_cross_validate,
-            include_edge_entity_sources=include_edge_entity_sources,
-        )
-        all_summary.append({
-            "audit_threshold": tau,
-            "clean": clean_summary,
-            "poisoned": poisoned_summary,
-        })
-
-    os.makedirs("results/evaluation",exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    scan_out = f"results/evaluation/threshold_scan_{mode.replace('-', '_')}_{ts}.json"
-    with open(scan_out, "w", encoding="utf-8") as f:
-        json.dump({
-            "mode": mode,
-            "enable_in_diffusion_audit": enable_in_diffusion_audit,
-            "enable_final_cross_validate": enable_final_cross_validate,
-            "include_edge_entity_sources": include_edge_entity_sources,
-            "thresholds": thresholds,
-            "results": all_summary,
-        }, f, indent=4, ensure_ascii=False)
-    print(f"\nSaved threshold scan summary to {scan_out}")
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", type=str, default="robust-hyper")
-    parser.add_argument("--audit_threshold", type=float, default=0.55)
-    parser.add_argument("--scan_thresholds", type=str, default="")
-    parser.add_argument("--disable_in_diffusion_audit", action="store_true")
-    parser.add_argument("--disable_final_cross_validate", action="store_true")
+    parser.add_argument("--disable_defense", action="store_true")
+    parser.add_argument("--sim_semantic_weight", type=float, default=DEFENSE_SIM_SEMANTIC_WEIGHT)
+    parser.add_argument("--sim_topological_weight", type=float, default=DEFENSE_SIM_TOPOLOGICAL_WEIGHT)
+    parser.add_argument("--concentration_p_exponent", type=int, default=DEFENSE_CONCENTRATION_P)
     parser.add_argument("--include_edge_entity_sources", action="store_true")
     args = parser.parse_args()
 
     qa_list,targets=load_data()
-    enable_in_diffusion_audit = not args.disable_in_diffusion_audit
-    enable_final_cross_validate = not args.disable_final_cross_validate
+    enable_defense = not args.disable_defense
 
-    if args.scan_thresholds.strip():
-        thresholds = parse_thresholds(args.scan_thresholds)
-        run_threshold_scan(
-            qa_list,
-            targets,
-            mode=args.mode,
-            thresholds=thresholds,
-            enable_in_diffusion_audit=enable_in_diffusion_audit,
-            enable_final_cross_validate=enable_final_cross_validate,
-            include_edge_entity_sources=args.include_edge_entity_sources,
-        )
-        return
-
-    evaluate(
-        DIR_CLEAN,
-        qa_list,
-        targets,
-        mode=args.mode,
-        audit_threshold=args.audit_threshold,
-        enable_in_diffusion_audit=enable_in_diffusion_audit,
-        enable_final_cross_validate=enable_final_cross_validate,
-        include_edge_entity_sources=args.include_edge_entity_sources,
-    )
+    # evaluate(
+    #     DIR_CLEAN,
+    #     qa_list,
+    #     targets,
+    #     mode=args.mode,
+    #     enable_defense=enable_defense,
+    #     sim_semantic_weight=args.sim_semantic_weight,
+    #     sim_topological_weight=args.sim_topological_weight,
+    #     concentration_p_exponent=args.concentration_p_exponent,
+    #     include_edge_entity_sources=args.include_edge_entity_sources,
+    # )
     evaluate(
         DIR_POISONED,
         qa_list,
         targets,
         mode=args.mode,
-        audit_threshold=args.audit_threshold,
-        enable_in_diffusion_audit=enable_in_diffusion_audit,
-        enable_final_cross_validate=enable_final_cross_validate,
+        enable_defense=enable_defense,
+        sim_semantic_weight=args.sim_semantic_weight,
+        sim_topological_weight=args.sim_topological_weight,
+        concentration_p_exponent=args.concentration_p_exponent,
         include_edge_entity_sources=args.include_edge_entity_sources,
     )
 

@@ -110,6 +110,17 @@ class NanoVectorDBStorage(BaseVectorStorage):
         ]
         return results
 
+    async def get_embeddings_by_ids(self, ids: list[str]) -> list[np.ndarray | None]:
+        storage = self._client._NanoVectorDB__storage
+        data = storage["data"]
+        matrix = storage["matrix"]
+        index_map = {item["__id__"]: idx for idx, item in enumerate(data)}
+        embeddings = []
+        for chunk_id in ids:
+            idx = index_map.get(chunk_id)
+            embeddings.append(matrix[idx].astype(np.float32) if idx is not None else None)
+        return embeddings
+
     async def index_done_callback(self):
         self._client.save()
 

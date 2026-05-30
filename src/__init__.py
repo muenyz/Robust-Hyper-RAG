@@ -1,9 +1,9 @@
-from .robust_hyperrag import RobustHyperRAG, LLMAuditConfig, LLMEdgeScore
+from .robust_hyperrag import DefenseConfig, DefenseEdgeScore, RobustHyperRAG
 from sotas.ragdefender import RagDefenderRAG
 
 __all__ = [
     "RobustHyperRAG",
     "RagDefenderRAG",
-    "LLMAuditConfig",
-    "LLMEdgeScore",
+    "DefenseConfig",
+    "DefenseEdgeScore",
 ]

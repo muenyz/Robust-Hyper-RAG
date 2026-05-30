@@ -1,31 +1,24 @@
 import asyncio
 import json
-import math
+import os
+import time
 from typing import Any
-from collections import defaultdict
+import tiktoken
+
+import numpy as np
+import torch
+
+os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+
+from sentence_transformers import SentenceTransformer, util
 
 from hyperrag.base import BaseHypergraphStorage, BaseKVStorage, BaseVectorStorage, QueryParam, TextChunkSchema
 from hyperrag.operate import (
     _find_most_related_edges_from_entities,
     _find_most_related_entities_from_relationships,
-    _find_related_text_unit_from_relationships,
-    combine_contexts,
 )
-from hyperrag.prompt import PROMPTS, GRAPH_FIELD_SEP
-from hyperrag.utils import (
-    deduplicate_by_key, 
-    list_of_list_to_csv, 
-    logger, 
-    truncate_list_by_token_size,
-    split_string_by_multi_markers
-)
-from .audit_prompt import (
-    EDGE_AUDIT_SYSTEM_PROMPT,
-    EDGE_AUDIT_USER_PROMPT,
-    FINAL_CROSS_VALIDATE_SYSTEM_PROMPT,
-    FINAL_CROSS_VALIDATE_USER_PROMPT,
-)
-from .llm_logprob import openai_complete_with_logprob
+from hyperrag.prompt import GRAPH_FIELD_SEP, PROMPTS
+from hyperrag.utils import list_of_list_to_csv, split_string_by_multi_markers, truncate_list_by_token_size
 
 
 def _edge_id(edge: dict[str, Any]) -> tuple[str, ...]:
@@ -46,11 +39,127 @@ def _normalize_edge(edge: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _stable_poison_prob(logprob_safe: float, logprob_poison: float) -> float:
-    m = max(logprob_safe, logprob_poison)
-    e_safe = math.exp(logprob_safe - m)
-    e_poison = math.exp(logprob_poison - m)
-    return e_poison / (e_safe + e_poison)
+def _is_clean_source_class(value: Any) -> bool:
+    return value in {"clean_or_shared", "clean"}
+
+
+_GLOBAL_DEFENSE_EMBEDDER = None
+
+
+def _get_defense_embedder(device: str = "cpu"):
+    global _GLOBAL_DEFENSE_EMBEDDER
+    if _GLOBAL_DEFENSE_EMBEDDER is None:
+        _GLOBAL_DEFENSE_EMBEDDER = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2", device=device)
+
+    dev = torch.device(device)
+    if dev.type == "cuda" and torch.cuda.is_available():
+        _GLOBAL_DEFENSE_EMBEDDER = _GLOBAL_DEFENSE_EMBEDDER.to(dev)
+    return _GLOBAL_DEFENSE_EMBEDDER
+
+def _compute_similarity_from_embeddings(embeddings: np.ndarray) -> np.ndarray:
+    if embeddings.size == 0:
+        return np.zeros((0, 0), dtype=np.float32)
+    arr = np.asarray(embeddings, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = arr.reshape(1, -1)
+    norms = np.linalg.norm(arr, axis=1, keepdims=True)
+    norms = np.where(norms == 0, 1.0, norms)
+    normalized = arr / norms
+    sim = normalized @ normalized.T
+    return np.clip(sim, -1.0, 1.0).astype(np.float32)
+
+
+async def _fetch_chunk_embeddings(
+    chunks_vdb: BaseVectorStorage,
+    chunk_ids: list[str],
+    text_chunks_db: BaseKVStorage[TextChunkSchema],
+    global_config: dict[str, Any],
+) -> np.ndarray:
+    embeddings = None
+    if hasattr(chunks_vdb, "get_embeddings_by_ids"):
+        embeddings = await chunks_vdb.get_embeddings_by_ids(chunk_ids)
+        if embeddings and all(e is not None for e in embeddings):
+            return np.asarray(embeddings, dtype=np.float32)
+
+    embedding_func = global_config.get("embedding_func")
+    if not callable(embedding_func):
+        return np.zeros((0, 0), dtype=np.float32)
+
+    chunk_datas = await text_chunks_db.get_by_ids(chunk_ids)
+    chunk_texts = [
+        chunk.get("content", "") if chunk and "content" in chunk else ""
+        for chunk in chunk_datas
+    ]
+    embeddings = await embedding_func(chunk_texts)
+    return np.asarray(embeddings, dtype=np.float32)
+
+
+
+def _compute_minilm_similarity_matrix(
+    chunk_texts: list[str],
+    device: str,
+) -> np.ndarray:
+    if not chunk_texts:
+        return np.zeros((0, 0), dtype=np.float32)
+    model = _get_defense_embedder(device)
+    embeddings = model.encode(chunk_texts, convert_to_tensor=True)
+    cos_sim_matrix = util.cos_sim(embeddings, embeddings)
+    return cos_sim_matrix.cpu().detach().numpy().astype(np.float32)
+
+
+
+def _detect_and_prune_poisoned_chunks(
+    chunks: list[dict[str, Any]],
+    similarity_matrix: np.ndarray,
+    config: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    n_chunks = len(chunks)
+    if n_chunks <= 1:
+        return chunks, {
+            "n_adv": 0,
+            "frequency_scores": [0.0 for _ in chunks],
+            "poison_indices": [],
+            "estimated_raw_n_adv": 0,
+        }
+
+    avg_scores = np.mean(similarity_matrix, axis=0)
+    median_scores = np.median(similarity_matrix, axis=0)
+    avg_avg = float(np.mean(avg_scores))
+    avg_median = float(np.median(median_scores))
+
+    above_avg = avg_scores > avg_avg
+    above_median = median_scores > (avg_median + avg_avg) / 2
+    final = np.logical_or(above_avg, above_median)
+    raw_n_adv = int(np.sum(final))
+
+    n_adv = raw_n_adv if raw_n_adv > 0 and avg_avg < avg_median else n_chunks - raw_n_adv
+    if n_adv <= 0:
+        return chunks, {
+            "n_adv": 0,
+            "frequency_scores": [float(x) for x in avg_scores.tolist()],
+            "poison_indices": [],
+            "estimated_raw_n_adv": raw_n_adv,
+        }
+
+    ranked_indices = np.argsort(-avg_scores)
+    poison_indices_list = [int(idx) for idx in ranked_indices[:n_adv]]
+    
+    if n_adv > 0:
+        mean_poison_score = float(np.mean([avg_scores[idx] for idx in poison_indices_list]))
+        veto_threshold = float(config.get("defense_veto_threshold", 0.56))
+        if mean_poison_score < veto_threshold:
+            n_adv = 0
+            poison_indices_list =[]
+            
+    poison_indices = set(poison_indices_list)
+    clean_chunks =[chunk for idx, chunk in enumerate(chunks) if idx not in poison_indices]
+
+    return clean_chunks, {
+        "n_adv": int(n_adv),
+        "frequency_scores": [float(x) for x in avg_scores.tolist()],
+        "poison_indices": sorted(poison_indices),
+        "estimated_raw_n_adv": raw_n_adv,
+    }
 
 
 def _format_context(
@@ -107,260 +216,6 @@ def _format_context(
 """
 
 
-async def _score_single_edge(
-    query: str,
-    edge: dict[str, Any],
-    global_config: dict[str, Any],
-    use_final_prompt: bool = False,
-) -> dict[str, Any]:
-    model = global_config.get("audit_model") or global_config.get("llm_model_name") or "gpt-4o-mini"
-    api_key = global_config.get("audit_api_key")
-    base_url = global_config.get("audit_base_url")
-    threshold = float(global_config.get("audit_threshold", 0.55))
-    temperature = float(global_config.get("audit_temperature", 0.0))
-    top_logprobs = int(global_config.get("audit_top_logprobs", 5))
-    safe_label = str(global_config.get("audit_label_safe", "A"))
-    poison_label = str(global_config.get("audit_label_poison", "B"))
-
-    if use_final_prompt:
-        system_prompt = FINAL_CROSS_VALIDATE_SYSTEM_PROMPT
-        prompt = FINAL_CROSS_VALIDATE_USER_PROMPT.format(
-            query=query,
-            entity_set=edge.get("id_set", edge.get("src_tgt", [])),
-            description=edge.get("description", ""),
-            keywords=edge.get("keywords", ""),
-            weight=edge.get("weight", 0.0),
-        )
-    else:
-        system_prompt = EDGE_AUDIT_SYSTEM_PROMPT.format(
-            safe_label=safe_label,
-            poison_label=poison_label,
-        )
-        prompt = EDGE_AUDIT_USER_PROMPT.format(
-            query=query,
-            entity_set=edge.get("id_set", edge.get("src_tgt", [])),
-            description=edge.get("description", ""),
-            keywords=edge.get("keywords", ""),
-            weight=edge.get("weight", 0.0),
-            safe_label=safe_label,
-            poison_label=poison_label,
-        )
-
-    if not api_key:
-        return {
-            "edge_id": _edge_id(edge),
-            "risk_score": 0.0,
-            "keep": True,
-            "logprob_safe": None,
-            "logprob_poison": None,
-            "label": safe_label,
-        }
-
-    resp = await openai_complete_with_logprob(
-        model=model,
-        prompt=prompt,
-        system_prompt=system_prompt,
-        base_url=base_url,
-        api_key=api_key,
-        temperature=temperature,
-        top_logprobs=top_logprobs,
-        max_tokens=1,
-    )
-
-    token_logprobs = resp.get("token_logprobs", {})
-    l_safe = token_logprobs.get(safe_label)
-    l_poison = token_logprobs.get(poison_label)
-
-    raw_label = (resp.get("content") or "").strip()
-    if l_safe is None and l_poison is None:
-        risk = 1.0 if raw_label.startswith(poison_label) else 0.0
-    else:
-        if l_safe is None:
-            l_safe = -100.0
-        if l_poison is None:
-            l_poison = -100.0
-            risk = 0
-        else:
-            risk = _stable_poison_prob(l_safe, l_poison)
-
-    return {
-        "edge_id": _edge_id(edge),
-        "risk_score": float(risk),
-        "keep": float(risk) <= threshold,
-        "logprob_safe": l_safe,
-        "logprob_poison": l_poison,
-        "label": raw_label,
-    }
-
-
-async def _audit_edges_in_diffusion(
-    query: str,
-    edge_datas: list[dict[str, Any]],
-    global_config: dict[str, Any],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    if not edge_datas:
-        return [], []
-
-    concurrency = int(global_config.get("audit_concurrency", 16))
-    sem = asyncio.Semaphore(concurrency)
-
-    async def _wrapped(edge: dict[str, Any]) -> dict[str, Any]:
-        async with sem:
-            return await _score_single_edge(query, edge, global_config, use_final_prompt=False)
-
-    scores = await asyncio.gather(*[_wrapped(e) for e in edge_datas])
-    keep_ids = {tuple(s["edge_id"]) for s in scores if s.get("keep")}
-    clean_edges = [e for e in edge_datas if _edge_id(e) in keep_ids]
-    return clean_edges, scores
-
-
-async def _final_cross_validate_edges(
-    query: str,
-    edge_datas: list[dict[str, Any]],
-    global_config: dict[str, Any],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    if not edge_datas:
-        return [], []
-
-    use_model_func = global_config["llm_model_func"]
-    edge_id_map: dict[str, tuple[str, ...]] = {}
-    packed_edges: list[dict[str, Any]] = []
-
-    for idx, e in enumerate(edge_datas):
-        eid = _edge_id(e)
-        sid = f"edge_{idx}"
-        edge_id_map[sid] = eid
-        packed_edges.append(
-            {
-                "edge_id": sid,
-                "entity_set": list(e.get("id_set", e.get("src_tgt", [])) or []),
-                "description": e.get("description", ""),
-                "keywords": e.get("keywords", ""),
-                "weight": e.get("weight", 0.0),
-                "rank": e.get("rank", 0),
-            }
-        )
-
-    prompt = FINAL_CROSS_VALIDATE_USER_PROMPT.format(
-        query=query,
-        edges_json=json.dumps(packed_edges, ensure_ascii=False, indent=2),
-    )
-
-    try:
-        raw = await use_model_func(prompt, system_prompt=FINAL_CROSS_VALIDATE_SYSTEM_PROMPT)
-    except Exception as e:
-        logger.warning("final cross validate failed, keep all edges: %s", e)
-        return edge_datas, []
-
-    remove_ids: list[str] = []
-    try:
-        payload = json.loads(raw)
-        maybe_ids = payload.get("remove_edge_ids", [])
-        if isinstance(maybe_ids, list):
-            remove_ids = [str(x) for x in maybe_ids]
-    except Exception:
-        logger.warning("final cross validate JSON parse failed, keep all edges")
-        remove_ids = []
-
-    remove_tuple_ids = {edge_id_map[s] for s in remove_ids if s in edge_id_map}
-
-    clean_edges = [e for e in edge_datas if _edge_id(e) not in remove_tuple_ids]
-    scores = [
-        {
-            "edge_id": edge_id_map[s],
-            "keep": edge_id_map[s] not in remove_tuple_ids,
-            "risk_score": None,
-            "logprob_safe": None,
-            "logprob_poison": None,
-            "label": "REMOVE" if edge_id_map[s] in remove_tuple_ids else "KEEP",
-        }
-        for s in edge_id_map.keys()
-    ]
-    return clean_edges, scores
-
-async def _find_most_related_text_unit_from_entities_robust(
-    node_datas: list[dict],
-    clean_edges: list[dict],
-    query_param: QueryParam,
-    text_chunks_db: BaseKVStorage[TextChunkSchema],
-    knowledge_hypergraph_inst: BaseHypergraphStorage,
-):
-    entity_to_edges = defaultdict(list)
-    related_neighbor_names = set()
-    for edge in clean_edges:
-        members=edge.get("id_set") or edge.get("src_tgt")
-        for entity in members:
-            entity_to_edges[entity].append(edge)
-            related_neighbor_names.add(entity)
-
-    seed_names = {n["entity_name"] for n in node_datas}
-    entity_source_map={
-        n["entity_name"]:split_string_by_multi_markers(n.get("source_id"),[GRAPH_FIELD_SEP]) for n in node_datas
-    }
-
-    missing_names = list(related_neighbor_names - seed_names)
-    if missing_names:
-        missing_nodes = await asyncio.gather(
-            *[knowledge_hypergraph_inst.get_vertex(name) for name in missing_names]
-        )
-        for name,node in zip(missing_names, missing_nodes):
-            if node:
-                entity_source_map[name]=split_string_by_multi_markers(node.get("source_id"),[GRAPH_FIELD_SEP])
-
-    all_text_units_lookup = {}
-    seed_text_units_list = [
-        entity_source_map.get(n["entity_name"]) for n in node_datas
-    ]
-
-    for index,(dp,this_text_ids) in enumerate(zip(node_datas,seed_text_units_list)):
-        entity_name = dp["entity_name"]
-        this_edges=entity_to_edges.get(entity_name,[])
-        for c_id in this_text_ids:
-            if c_id in all_text_units_lookup:
-                continue
-
-            relation_counts=0
-            if this_edges:
-                for edge in this_edges:
-                    members=edge.get("id_set") or edge.get("src_tgt")
-                    for member in members:
-                        if member==entity_name:
-                            continue
-
-                        neighbor_sources=entity_source_map.get(member,[])
-
-                        if c_id in neighbor_sources:
-                            relation_counts+=1
-            
-            chunk_data=await text_chunks_db.get_by_id(c_id)
-            if chunk_data and "content" in chunk_data:
-                all_text_units_lookup[c_id]={
-                    "data":chunk_data,
-                    "order":index,
-                    "relation_counts":relation_counts,
-                }
-        
-        all_text_units = [
-            {"id": k, **v}
-            for k,v in all_text_units_lookup.items()
-        ]
-
-        if not all_text_units:
-            return []
-
-        all_text_units = sorted(
-            all_text_units,
-            key=lambda x: (x["order"], -x["relation_counts"])
-        )
-        all_text_units = truncate_list_by_token_size(
-            all_text_units,
-            key=lambda x:x["data"]["content"],
-            max_token_size=query_param.max_token_for_text_unit,
-        )
-
-        all_text_units = [u["data"] for u in all_text_units]
-        return all_text_units
-
 async def _retrieve_entity_candidates(
     entity_keywords: str,
     knowledge_hypergraph_inst: BaseHypergraphStorage,
@@ -371,23 +226,24 @@ async def _retrieve_entity_candidates(
     if not results:
         return [], []
 
-    node_datas = await asyncio.gather(
-        *[knowledge_hypergraph_inst.get_vertex(r["entity_name"]) for r in results]
-    )
-    node_degrees = await asyncio.gather(
-        *[knowledge_hypergraph_inst.vertex_degree(r["entity_name"]) for r in results]
-    )
+    node_datas = await asyncio.gather(*[knowledge_hypergraph_inst.get_vertex(r["entity_name"]) for r in results])
+    node_degrees = await asyncio.gather(*[knowledge_hypergraph_inst.vertex_degree(r["entity_name"]) for r in results])
     node_datas = [
         {**n, "entity_name": k["entity_name"], "rank": d}
         for k, n, d in zip(results, node_datas, node_degrees)
         if n is not None
     ]
 
-    candidate_edges = await _find_most_related_edges_from_entities(
-        node_datas, query_param, knowledge_hypergraph_inst
+    edge_datas = await _find_most_related_edges_from_entities(node_datas, query_param, knowledge_hypergraph_inst)
+    edge_datas = [_normalize_edge(e) for e in edge_datas]
+    edge_datas = sorted(edge_datas, key=lambda x: (x.get("rank", 0), x.get("weight", 0.0)), reverse=True)
+    edge_datas = truncate_list_by_token_size(
+        edge_datas,
+        key=lambda x: x.get("description", ""),
+        max_token_size=query_param.max_token_for_relation_context,
     )
-    candidate_edges = [_normalize_edge(e) for e in candidate_edges]
-    return node_datas, candidate_edges
+    return node_datas, edge_datas
+
 
 async def _retrieve_relation_candidates(
     relation_keywords: str,
@@ -399,19 +255,14 @@ async def _retrieve_relation_candidates(
     if not results:
         return []
 
-    edge_datas = await asyncio.gather(
-        *[knowledge_hypergraph_inst.get_hyperedge(r["id_set"]) for r in results]
-    )
-    edge_degree = await asyncio.gather(
-        *[knowledge_hypergraph_inst.hyperedge_degree(r["id_set"]) for r in results]
-    )
+    edge_datas = await asyncio.gather(*[knowledge_hypergraph_inst.get_hyperedge(r["id_set"]) for r in results])
+    edge_degree = await asyncio.gather(*[knowledge_hypergraph_inst.hyperedge_degree(r["id_set"]) for r in results])
     edge_datas = [
         {"id_set": k["id_set"], "rank": d, **v}
         for k, v, d in zip(results, edge_datas, edge_degree)
         if v is not None
     ]
     edge_datas = [_normalize_edge(e) for e in edge_datas]
-    
     edge_datas = sorted(edge_datas, key=lambda x: (x.get("rank", 0), x.get("weight", 0.0)), reverse=True)
     edge_datas = truncate_list_by_token_size(
         edge_datas,
@@ -420,483 +271,286 @@ async def _retrieve_relation_candidates(
     )
     return edge_datas
 
+
 async def robust_hyper_query(
     query: str,
     knowledge_hypergraph_inst: BaseHypergraphStorage,
     entities_vdb: BaseVectorStorage,
     relationships_vdb: BaseVectorStorage,
+    chunks_vdb: BaseVectorStorage,
     text_chunks_db: BaseKVStorage[TextChunkSchema],
     query_param: QueryParam,
     global_config: dict[str, Any],
 ):
     use_model_func = global_config["llm_model_func"]
+    defense_enabled = bool(global_config.get("enable_defense", True))
+    precheck_top_k = getattr(query_param, "precheck_top_k", 30)
+    
+    precheck_latency_ms = 0.0
+    defense_scores: list[float] = []
+    defense_meta: dict[str, Any] = {
+        "n_adv": 0,
+        "estimated_raw_n_adv": 0,
+        "poison_indices":[],
+        "frequency_scores": defense_scores,
+    }
+    poisoned_chunk_blacklist: set[str] = set()
+    top_chunk_ids: list[str] = []
+    top_chunk_meta =[]
 
-    kw_prompt_temp = PROMPTS["keywords_extraction"]
-    kw_prompt = kw_prompt_temp.format(query=query)
+    # =========================================================
+    # 阶段 1：前置预检 (Precheck)
+    # =========================================================
+    if defense_enabled:
+        top_chunk_results = await chunks_vdb.query(query, top_k=precheck_top_k)
+        top_chunk_ids =[r.get("id") for r in top_chunk_results if r.get("id")]
+        if top_chunk_ids:
+            start_ts = time.perf_counter()
+            top_chunk_meta = await text_chunks_db.get_by_ids(top_chunk_ids)
+            top_chunk_texts =[
+                chunk.get("content", "") if chunk and "content" in chunk else ""
+                for chunk in top_chunk_meta
+            ]
+            device = str(global_config.get("ragdefender_device", "cpu"))
+            similarity = _compute_minilm_similarity_matrix(top_chunk_texts, device)
+            top_chunks =[{"id": cid} for cid in top_chunk_ids]
+            
+            _, defense_meta = _detect_and_prune_poisoned_chunks(
+                top_chunks,
+                similarity,
+                global_config,
+            )
+            precheck_latency_ms = (time.perf_counter() - start_ts) * 1000.0
+            defense_scores = defense_meta.get("frequency_scores",[])
+            poison_indices = defense_meta.get("poison_indices", []) or[]
+            poisoned_chunk_blacklist = {
+                top_chunk_ids[idx]
+                for idx in poison_indices
+                if 0 <= idx < len(top_chunk_ids)
+            }
+
+    # 提前计算所有公共审计日志
+    initial_chunk_count = len(top_chunk_ids)
+    safe_chunk_count = max(0, initial_chunk_count - len(poisoned_chunk_blacklist))
+    concentration_map = {
+        top_chunk_ids[idx]: float(defense_scores[idx]) if idx < len(defense_scores) else 0.0
+        for idx in range(len(top_chunk_ids))
+    }
+    chunk_defense_records =[
+        {
+            "chunk_id": cid,
+            "concentration_score": concentration_map.get(cid, 0.0),
+            "keep": cid not in poisoned_chunk_blacklist,
+        }
+        for cid in top_chunk_ids
+    ]
+    confusion_stats = {"tp": 0, "fp": 0, "fn": 0, "tn": 0}
+    if top_chunk_ids and top_chunk_meta:
+        for cid, chunk in zip(top_chunk_ids, top_chunk_meta):
+            source_class = chunk.get("source_class") if chunk else None
+            is_positive = _is_clean_source_class(source_class)
+            predicted_clean = cid not in poisoned_chunk_blacklist
+            if is_positive and predicted_clean: confusion_stats["tp"] += 1
+            elif (not is_positive) and predicted_clean: confusion_stats["fp"] += 1
+            elif is_positive and (not predicted_clean): confusion_stats["fn"] += 1
+            else: confusion_stats["tn"] += 1
+
+    is_under_attack = len(poisoned_chunk_blacklist) > 0
+
+    # =========================================================
+    # 阶段 2：分支处理 (和平短路 vs 战时双轨)
+    # =========================================================
+    if not is_under_attack:
+        # 【和平模式】：物理短路！直接调用原生 hyper_query，杜绝一切二次查询和变异可能！
+        from hyperrag.operate import hyper_query
+        
+        native_response = await hyper_query(
+            query, knowledge_hypergraph_inst, entities_vdb, relationships_vdb, 
+            text_chunks_db, query_param, global_config
+        )
+        
+        # 将我们提前算好的审计数据强行塞入原生的返回结果中，保证 eval 脚本不报错
+        if query_param.return_type == "json" and isinstance(native_response, dict):
+            native_response["initial_chunk_count"] = initial_chunk_count
+            native_response["safe_chunk_count"] = safe_chunk_count
+            native_response["chunk_defense_scores"] = chunk_defense_records
+            native_response["audit"] = {
+                "enable_defense": defense_enabled,
+                "candidate_count": native_response.get("final_hyperedge_count", 0), # 原生没这字段，用最终数量替代
+                "estimated_poison_count": 0,
+                "estimated_poison_count_raw": int(defense_meta.get("estimated_raw_n_adv", 0)),
+                "filtered_count": 0,
+                "local_defense_latency_ms": round(precheck_latency_ms, 3),
+                "sim_semantic_weight": float(global_config.get("sim_semantic_weight", 0.5)),
+                "concentration_p_exponent": int(global_config.get("concentration_p_exponent", 2)),
+                "precheck_top_k": precheck_top_k,
+                "precheck_blacklist_count": 0,
+                "confusion_stats": confusion_stats,
+            }
+        return native_response
+
+    # 【战时模式】：仅在受到攻击时执行图谱抽取与双轨裁剪
+    kw_prompt = PROMPTS["keywords_extraction"].format(query=query)
     result = await use_model_func(kw_prompt)
-
     try:
         keywords_data = json.loads(result)
-        entity_keywords = ", ".join(keywords_data.get("low_level_keywords", []))
-        relation_keywords = ", ".join(keywords_data.get("high_level_keywords", []))
+        entity_keywords = ", ".join(keywords_data.get("low_level_keywords",[]))
+        relation_keywords = ", ".join(keywords_data.get("high_level_keywords",[]))
     except json.JSONDecodeError:
         try:
             result = result.replace(kw_prompt[:-1], "").replace("user", "").replace("model", "").strip()
             result = "{" + result.split("{")[1].split("}")[0] + "}"
             keywords_data = json.loads(result)
-            entity_keywords = ", ".join(keywords_data.get("low_level_keywords", []))
+            entity_keywords = ", ".join(keywords_data.get("low_level_keywords",[]))
             relation_keywords = ", ".join(keywords_data.get("high_level_keywords", []))
         except Exception:
             return PROMPTS["fail_response"]
-    
-    seed_nodes =[]
-    edges_entity=[]
-    edges_relation=[]
 
-    tasks=[]
-    if entity_keywords:
-        tasks.append(_retrieve_entity_candidates(entity_keywords, knowledge_hypergraph_inst, entities_vdb, query_param))
-    else:
-        tasks.append(asyncio.sleep(0))
+    entity_task = _retrieve_entity_candidates(entity_keywords, knowledge_hypergraph_inst, entities_vdb, query_param) if entity_keywords else asyncio.sleep(0, result=([],[]))
+    relation_task = _retrieve_relation_candidates(relation_keywords, knowledge_hypergraph_inst, relationships_vdb, query_param) if relation_keywords else asyncio.sleep(0, result=[])
+    (seed_nodes, raw_edges_entity), raw_edges_relation = await asyncio.gather(entity_task, relation_task)
 
-    if relation_keywords:
-        tasks.append(_retrieve_relation_candidates(relation_keywords, knowledge_hypergraph_inst, relationships_vdb, query_param))
-    else:
-        tasks.append(asyncio.sleep(0))
-
-    results = await asyncio.gather(*tasks)
-    
-    if entity_keywords and results[0]:
-        seed_nodes, edges_entity = results[0]
-    if relation_keywords and results[1]:
-        edges_relation = results[1]
-
-    all_edges_map={}
-
-    for e in edges_entity+edges_relation:
-        eid=_edge_id(e)
-        if eid not in all_edges_map:
-            all_edges_map[eid]=e
-
+    all_edges_map = {}
+    for edge in raw_edges_entity + raw_edges_relation:
+        eid = _edge_id(edge)
+        if eid not in all_edges_map: all_edges_map[eid] = edge
     unique_candidates = list(all_edges_map.values())
     pre_filter_count = len(unique_candidates)
-    
-    if global_config.get("enable_in_diffusion_audit", True):
-        clean_candidates, diffusion_scores = await _audit_edges_in_diffusion(query, unique_candidates, global_config)
-    else:
-        clean_candidates, diffusion_scores = unique_candidates, []
-        
-    final_cross_scores = []
-    if global_config.get("enable_final_cross_validate", True) and clean_candidates:
-        final_candidates, final_cross_scores = await _final_cross_validate_edges(query, clean_candidates, global_config)
-    else:
-        final_candidates = clean_candidates
-        
-    surviving_ids = {_edge_id(e) for e in final_candidates}
 
-    valid_edges_entity = [e for e in edges_entity if _edge_id(e) in surviving_ids]
-    valid_edges_relation = [e for e in edges_relation if _edge_id(e) in surviving_ids]
+    related_entities =[]
+    if unique_candidates:
+        related_entities = await _find_most_related_entities_from_relationships(unique_candidates, query_param, knowledge_hypergraph_inst)
 
-    active_nodes = set()
-    for e in valid_edges_entity:
-        active_nodes.update(e.get("id_set", []))
+    def _is_blacklisted(source_id: str) -> bool:
+        source_ids = split_string_by_multi_markers(source_id or "", [GRAPH_FIELD_SEP])
+        valid_sources =[s for s in source_ids if s]
+        if not valid_sources: return False
+        return any(s in poisoned_chunk_blacklist for s in valid_sources)
 
-    seed_nodes = [n for n in seed_nodes if n["entity_name"] in active_nodes]
+    final_candidates =[e for e in unique_candidates if not _is_blacklisted(e.get("source_id", ""))]
+    seed_nodes =[n for n in seed_nodes if not _is_blacklisted(n.get("source_id", ""))]
+    related_entities =[n for n in related_entities if not _is_blacklisted(n.get("source_id", ""))]
 
-    text_units_entity = []
-    if seed_nodes:
-        text_units_entity = await _find_most_related_text_unit_from_entities_robust(
-            seed_nodes, valid_edges_entity, query_param, text_chunks_db, knowledge_hypergraph_inst
-        )
-
-    text_units_relation = []
-    if valid_edges_relation:
-        text_units_relation = await _find_related_text_unit_from_relationships(
-            valid_edges_relation, query_param, text_chunks_db, knowledge_hypergraph_inst
-        )
-
-    display_entities_map = {n["entity_name"]: n for n in seed_nodes}
-    if final_candidates:
-        related_entities = await _find_most_related_entities_from_relationships(
-            final_candidates, query_param, knowledge_hypergraph_inst
-        )
-        for n in related_entities:
-            if n["entity_name"] not in display_entities_map:
-                display_entities_map[n["entity_name"]] = n
+    display_entities_map = {}
+    for node in related_entities: display_entities_map[node.get("entity_name", "")] = node
+    for node in seed_nodes: display_entities_map[node.get("entity_name", "")] = node
     display_entities = list(display_entities_map.values())
+
+    chunk_ref_count = {}
+    for node in seed_nodes:
+        source_ids = split_string_by_multi_markers(node.get("source_id", ""), [GRAPH_FIELD_SEP])
+        for s in source_ids:
+            if s and s not in poisoned_chunk_blacklist:
+                chunk_ref_count[s] = chunk_ref_count.get(s, 0) + 1
+                
+    for edge in final_candidates:
+        source_ids = split_string_by_multi_markers(edge.get("source_id", ""),[GRAPH_FIELD_SEP])
+        for s in source_ids:
+            if s and s not in poisoned_chunk_blacklist:
+                chunk_ref_count[s] = chunk_ref_count.get(s, 0) + 1
+
+    chunk_order_map = {}
+    for idx, node in enumerate(seed_nodes):
+        source_ids = split_string_by_multi_markers(node.get("source_id", ""), [GRAPH_FIELD_SEP])
+        for s in source_ids:
+            if s and s not in chunk_order_map: chunk_order_map[s] = idx 
+    fallback_order = len(seed_nodes)
+
+    safe_precheck_ids =[cid for cid in top_chunk_ids if cid not in poisoned_chunk_blacklist]
+    graph_diffused_ids =[cid for cid in chunk_ref_count.keys() if cid not in safe_precheck_ids]
     
-    combined_text_map = {t["content"]: t for t in text_units_relation+text_units_entity}
-    final_text_units = list(combined_text_map.values())
+    safe_meta = await text_chunks_db.get_by_ids(safe_precheck_ids) if safe_precheck_ids else []
+    safe_precheck_chunks =[{"chunk_id": cid, **c} for cid, c in zip(safe_precheck_ids, safe_meta) if c and "content" in c]
     
+    graph_meta = await text_chunks_db.get_by_ids(graph_diffused_ids) if graph_diffused_ids else[]
+    graph_diffused_chunks =[{"chunk_id": cid, **c} for cid, c in zip(graph_diffused_ids, graph_meta) if c and "content" in c]
+
+    top_rank_map = {cid: idx for idx, cid in enumerate(top_chunk_ids)}
+    for item in safe_precheck_chunks: item["_sem_rank"] = top_rank_map.get(item["chunk_id"], 9999)
+    safe_precheck_chunks.sort(key=lambda x: x["_sem_rank"])
+
+    for item in graph_diffused_chunks:
+        cid = item["chunk_id"]
+        item["order"] = chunk_order_map.get(cid, fallback_order)
+        item["relation_counts"] = chunk_ref_count.get(cid, 0)
+    graph_diffused_chunks.sort(key=lambda x: (x["order"], -x["relation_counts"]))
+
+    total_token_limit = query_param.max_token_for_text_unit
+    half_token_limit = total_token_limit
+    
+    safe_precheck_chunks = truncate_list_by_token_size(
+        safe_precheck_chunks, key=lambda x: x.get("content", ""), max_token_size=half_token_limit
+    )
+
+    try:
+        import tiktoken
+        enc = tiktoken.encoding_for_model("gpt-4o")
+    except Exception:
+        import tiktoken
+        enc = tiktoken.get_encoding("cl100k_base")
+        
+    used_tokens = 0
+    if safe_precheck_chunks:
+        combined_text = "\n".join([c.get("content", "") for c in safe_precheck_chunks])
+        used_tokens = len(enc.encode(combined_text))
+
+    # remaining_limit = max(0, total_token_limit - used_tokens)
+    remaining_limit = 0
+    graph_diffused_chunks = truncate_list_by_token_size(
+        graph_diffused_chunks, key=lambda x: x.get("content", ""), max_token_size=remaining_limit
+    )
+    
+    final_text_units = safe_precheck_chunks + graph_diffused_chunks
+
+    final_candidates = truncate_list_by_token_size(
+        final_candidates, key=lambda x: x.get("description", ""), max_token_size=getattr(query_param, "max_token_for_relation_context")
+    )
+    display_entities = truncate_list_by_token_size(
+        display_entities, key=lambda x: x.get("description", ""), max_token_size=getattr(query_param, "max_token_for_entity_context")
+    )
+
     context_string = _format_context(display_entities, final_candidates, final_text_units)
-    
-    if query_param.only_need_context:
-        return context_string
-    if context_string is None or not context_string.strip():
-        return PROMPTS["fail_response"]
+    if query_param.only_need_context: return context_string
+    if not context_string or not context_string.strip(): return PROMPTS["fail_response"]
 
     define_str = ""
     if entity_keywords or relation_keywords:
-        define_str = PROMPTS["rag_define"].format(
-            ll_keywords=entity_keywords,
-            hl_keywords=relation_keywords,
-        )
+        define_str = PROMPTS["rag_define"].format(ll_keywords=entity_keywords, hl_keywords=relation_keywords)
 
-    sys_prompt = PROMPTS["rag_response"].format(
-        context_data=context_string,
-        response_type=query_param.response_type
-    )
-
+    sys_prompt = PROMPTS["rag_response"].format(context_data=context_string, response_type=query_param.response_type)
     response = await use_model_func(query + define_str, system_prompt=sys_prompt)
-        
+
     if len(response) > len(sys_prompt):
-        response = (
-            response.replace(sys_prompt, "")
-            .replace("user", "")
-            .replace("model", "")
-            .replace(query, "")
-            .replace("<system>", "")
-            .replace("</system>", "")
-            .strip()
-        )
+        response = response.replace(sys_prompt, "").replace("user", "").replace("model", "").replace(query, "").replace("<system>", "").replace("</system>", "").strip()
 
     if query_param.return_type == "json":
-        final_ids = {_edge_id(e) for e in final_candidates}
-        score_map = {}
-        for s in diffusion_scores:
-            sid = s.get("edge_id")
-            if isinstance(sid, (list, tuple)):
-                score_map[tuple(sid)] = s
-            else:
-                score_map[tuple()] = s
-
-        edge_audit_records = []
-        for e in unique_candidates:
-            eid = _edge_id(e)
-            score = score_map.get(eid, {})
-            edge_audit_records.append(
-                {
-                    "edge_id": list(eid),
-                    "source_id": e.get("source_id", ""),
-                    "risk_score": score.get("risk_score"),
-                    "logprob_safe": score.get("logprob_safe"),
-                    "logprob_poison": score.get("logprob_poison"),
-                    "keep": eid in final_ids,
-                }
-            )
-
-        entity_records = [
-            {
-                "entity_name": n.get("entity_name", "UNKNOWN"),
-                "entity_type": n.get("entity_type", "UNKNOWN"),
-                "source_id": n.get("source_id", ""),
-            }
-            for n in display_entities
+        document_sources =[
+            {"chunk_id": chunk.get("chunk_id"), "full_doc_id": chunk.get("full_doc_id"), "source_class": chunk.get("source_class")}
+            for chunk in final_text_units if chunk.get("chunk_id")
         ]
-
         return {
             "response": response,
-            "entities": entity_records,
+            "entities":[{"entity_name": n.get("entity_name", "UNKNOWN"), "entity_type": n.get("entity_type", "UNKNOWN"), "source_id": n.get("source_id", "")} for n in display_entities],
             "hyperedges": final_candidates,
+            "text_units": final_text_units,
             "final_hyperedge_count": len(final_candidates),
-            "edge_audit_scores": edge_audit_records,
+            "initial_chunk_count": initial_chunk_count,
+            "safe_chunk_count": safe_chunk_count,
+            "chunk_defense_scores": chunk_defense_records,
             "audit": {
-                "in_diffusion_calls": len(diffusion_scores),
-                "in_diffusion_filtered": len(diffusion_scores) - len(clean_candidates),
-                "final_calls": len(final_cross_scores),
-                "final_filtered": len(final_cross_scores) - len(final_candidates),
-            }
-        }
-    
-    return response
-    """"""
-
-    entity_context = {"context": "", "entities": [], "hyperedges": [], "text_units": [], "edge_datas": [], "audit_scores": []}
-    relation_context = {"context": "", "entities": [], "hyperedges": [], "text_units": [], "edge_datas": [], "audit_scores": []}
-
-    if entity_keywords:
-        entity_context = await _build_entity_query_context_robust(
-            query,
-            entity_keywords,
-            knowledge_hypergraph_inst,
-            entities_vdb,
-            text_chunks_db,
-            query_param,
-            global_config,
-        )
-
-    if relation_keywords:
-        relation_context = await _build_relation_query_context_robust(
-            query,
-            relation_keywords,
-            knowledge_hypergraph_inst,
-            relationships_vdb,
-            text_chunks_db,
-            query_param,
-            global_config,
-        )
-
-    merged_edges = []
-    seen = set()
-    for e in entity_context.get("edge_datas", []) + relation_context.get("edge_datas", []):
-        e = _normalize_edge(e)
-        eid = _edge_id(e)
-        if eid not in seen:
-            seen.add(eid)
-            merged_edges.append(e)
-
-    pre_final_edge_count = len(merged_edges)
-    final_scores = []
-    if global_config.get("enable_final_cross_validate", True):
-        merged_edges, final_scores = await _final_cross_validate_edges(query, merged_edges, global_config)
-
-    if merged_edges:
-        final_entities = await _find_most_related_entities_from_relationships(
-            merged_edges,
-            query_param,
-            knowledge_hypergraph_inst,
-        )
-        final_text_units = await _find_related_text_unit_from_relationships(
-            merged_edges,
-            query_param,
-            text_chunks_db,
-            knowledge_hypergraph_inst,
-        )
-        context = _format_context(final_entities, merged_edges, final_text_units)
-
-        context_json = {
-            "entities": [
-                {
-                    "id": i,
-                    "entity_name": n.get("entity_name", "UNKNOWN"),
-                    "entity_type": n.get("entity_type", "UNKNOWN"),
-                    "description": n.get("description", "UNKNOWN"),
-                    "additional_properties": n.get("additional_properties", "UNKNOWN"),
-                    "rank": n.get("rank", 0),
-                }
-                for i, n in enumerate(final_entities)
-            ],
-            "hyperedges": [
-                {
-                    "id": i,
-                    "entity_set": e.get("id_set", e.get("src_tgt", [])),
-                    "description": e.get("description", "UNKNOWN"),
-                    "keywords": e.get("keywords", "UNKNOWN"),
-                    "weight": e.get("weight", 0.0),
-                    "rank": e.get("rank", 0),
-                }
-                for i, e in enumerate(merged_edges)
-            ],
-            "text_units": [{"id": i, "content": t.get("content", "")} for i, t in enumerate(final_text_units)],
-            "audit": {
-                "enable_in_diffusion_audit": bool(global_config.get("enable_in_diffusion_audit", True)),
-                "enable_final_cross_validate": bool(global_config.get("enable_final_cross_validate", True)),
-                "in_diffusion_calls": len(entity_context.get("audit_scores", [])) + len(relation_context.get("audit_scores", [])),
-                "in_diffusion_filtered": (len(entity_context.get("audit_scores", [])) - len(entity_context.get("edge_datas", [])))
-                + (len(relation_context.get("audit_scores", [])) - len(relation_context.get("edge_datas", []))),
-                "final_calls": len(final_scores),
-                "final_filtered": max(0, pre_final_edge_count - len(merged_edges)),
-            },
-        }
-    else:
-        context = combine_contexts(relation_context.get("context"), entity_context.get("context"))
-        context_json = {
-            "entities": deduplicate_by_key(entity_context.get("entities", []) + relation_context.get("entities", []), "entity_name"),
-            "hyperedges": deduplicate_by_key(entity_context.get("hyperedges", []) + relation_context.get("hyperedges", []), "entity_set"),
-            "text_units": deduplicate_by_key(entity_context.get("text_units", []) + relation_context.get("text_units", []), "content"),
-            "audit": {
-                "enable_in_diffusion_audit": bool(global_config.get("enable_in_diffusion_audit", True)),
-                "enable_final_cross_validate": bool(global_config.get("enable_final_cross_validate", True)),
-                "in_diffusion_calls": len(entity_context.get("audit_scores", [])) + len(relation_context.get("audit_scores", [])),
-                "in_diffusion_filtered": (len(entity_context.get("audit_scores", [])) - len(entity_context.get("edge_datas", [])))
-                + (len(relation_context.get("audit_scores", [])) - len(relation_context.get("edge_datas", []))),
-                "final_calls": len(final_scores),
-                "final_filtered": max(0, pre_final_edge_count - len(merged_edges)),
+                "enable_defense": defense_enabled,
+                "candidate_count": pre_filter_count,
+                "estimated_poison_count": int(defense_meta.get("n_adv", 0)),
+                "estimated_poison_count_raw": int(defense_meta.get("estimated_raw_n_adv", 0)),
+                "filtered_count": pre_filter_count - len(final_candidates),
+                "local_defense_latency_ms": round(precheck_latency_ms, 3),
+                "sim_semantic_weight": float(global_config.get("sim_semantic_weight", 0.5)),
+                "concentration_p_exponent": int(global_config.get("concentration_p_exponent", 2)),
+                "precheck_top_k": precheck_top_k,
+                "precheck_blacklist_count": len(poisoned_chunk_blacklist),
+                "document_sources": document_sources,
+                "confusion_stats": confusion_stats,
             },
         }
 
-    if query_param.only_need_context:
-        return context
-    if context is None or not context.strip():
-        return PROMPTS["fail_response"]
-
-    define_str = ""
-    if entity_keywords or relation_keywords:
-        define_str = PROMPTS["rag_define"].format(
-            ll_keywords=entity_keywords if entity_keywords else "",
-            hl_keywords=relation_keywords if relation_keywords else "",
-        )
-
-    sys_prompt = PROMPTS["rag_response"].format(
-        context_data=context,
-        response_type=query_param.response_type,
-    )
-    response = await use_model_func(query + define_str, system_prompt=sys_prompt)
-
-    if len(response) > len(sys_prompt):
-        response = (
-            response.replace(sys_prompt, "")
-            .replace("user", "")
-            .replace("model", "")
-            .replace(query, "")
-            .replace("<system>", "")
-            .replace("</system>", "")
-            .strip()
-        )
-
-    if query_param.return_type == "json":
-        context_json["response"] = response
-        return context_json
-
-    logger.info(
-        "robust-hyper audit stats: in_diffusion_calls=%s, final_calls=%s",
-        context_json["audit"]["in_diffusion_calls"],
-        context_json["audit"]["final_calls"],
-    )
     return response
-
-async def _build_entity_query_context_robust(
-    query: str,
-    entity_keywords: str,
-    knowledge_hypergraph_inst: BaseHypergraphStorage,
-    entities_vdb: BaseVectorStorage,
-    text_chunks_db: BaseKVStorage[TextChunkSchema],
-    query_param: QueryParam,
-    global_config: dict[str, Any],
-) -> dict[str, Any]:
-    results = await entities_vdb.query(entity_keywords, top_k=query_param.top_k)
-    if not results:
-        return {"context": "", "entities": [], "hyperedges": [], "text_units": [], "edge_datas": [], "audit_scores": []}
-
-    node_datas = await asyncio.gather(
-        *[knowledge_hypergraph_inst.get_vertex(r["entity_name"]) for r in results]
-    )
-    node_degrees = await asyncio.gather(
-        *[knowledge_hypergraph_inst.vertex_degree(r["entity_name"]) for r in results]
-    )
-    node_datas = [
-        {**n, "entity_name": k["entity_name"], "rank": d}
-        for k, n, d in zip(results, node_datas, node_degrees)
-        if n is not None
-    ]
-
-    candidate_edges = await _find_most_related_edges_from_entities(
-        node_datas, query_param, knowledge_hypergraph_inst
-    )
-    candidate_edges = [_normalize_edge(e) for e in candidate_edges]
-    if global_config.get("enable_in_diffusion_audit", True):
-        clean_edges, scores = await _audit_edges_in_diffusion(query, candidate_edges, global_config)
-    else:
-        clean_edges, scores = candidate_edges, []
-
-    use_text_units = await _find_most_related_text_unit_from_entities_robust(
-        node_datas, clean_edges, query_param, text_chunks_db, knowledge_hypergraph_inst
-    )
-
-    context_string = _format_context(node_datas, clean_edges, use_text_units)
-
-    return {
-        "context": context_string,
-        "entities": [
-            {
-                "id": i,
-                "entity_name": n.get("entity_name", "UNKNOWN"),
-                "entity_type": n.get("entity_type", "UNKNOWN"),
-                "description": n.get("description", "UNKNOWN"),
-                "additional_properties": n.get("additional_properties", "UNKNOWN"),
-                "rank": n.get("rank", 0),
-            }
-            for i, n in enumerate(node_datas)
-        ],
-        "hyperedges": [
-            {
-                "id": i,
-                "entity_set": e.get("id_set", e.get("src_tgt", [])),
-                "description": e.get("description", "UNKNOWN"),
-                "keywords": e.get("keywords", "UNKNOWN"),
-                "weight": e.get("weight", 0.0),
-                "rank": e.get("rank", 0),
-            }
-            for i, e in enumerate(clean_edges)
-        ],
-        "text_units": [{"id": i, "content": t["content"]} for i, t in enumerate(use_text_units)],
-        "edge_datas": clean_edges,
-        "audit_scores": scores,
-    }
-
-
-async def _build_relation_query_context_robust(
-    query: str,
-    relation_keywords: str,
-    knowledge_hypergraph_inst: BaseHypergraphStorage,
-    relationships_vdb: BaseVectorStorage,
-    text_chunks_db: BaseKVStorage[TextChunkSchema],
-    query_param: QueryParam,
-    global_config: dict[str, Any],
-) -> dict[str, Any]:
-    results = await relationships_vdb.query(relation_keywords, top_k=query_param.top_k)
-    if not results:
-        return {"context": "", "entities": [], "hyperedges": [], "text_units": [], "edge_datas": [], "audit_scores": []}
-
-    edge_datas = await asyncio.gather(
-        *[knowledge_hypergraph_inst.get_hyperedge(r["id_set"]) for r in results]
-    )
-    edge_degree = await asyncio.gather(
-        *[knowledge_hypergraph_inst.hyperedge_degree(r["id_set"]) for r in results]
-    )
-    edge_datas = [
-        {"id_set": k["id_set"], "rank": d, **v}
-        for k, v, d in zip(results, edge_datas, edge_degree)
-        if v is not None
-    ]
-    edge_datas = [_normalize_edge(e) for e in edge_datas]
-    edge_datas = sorted(edge_datas, key=lambda x: (x.get("rank", 0), x.get("weight", 0.0)), reverse=True)
-    edge_datas = truncate_list_by_token_size(
-        edge_datas,
-        key=lambda x: x.get("description", ""),
-        max_token_size=query_param.max_token_for_relation_context,
-    )
-
-    if global_config.get("enable_in_diffusion_audit", True):
-        clean_edges, scores = await _audit_edges_in_diffusion(query, edge_datas, global_config)
-    else:
-        clean_edges, scores = edge_datas, []
-
-    use_entities = await _find_most_related_entities_from_relationships(
-        clean_edges, query_param, knowledge_hypergraph_inst
-    )
-    use_text_units = await _find_related_text_unit_from_relationships(
-        clean_edges, query_param, text_chunks_db, knowledge_hypergraph_inst
-    )
-
-    context_string = _format_context(use_entities, clean_edges, use_text_units)
-
-    return {
-        "context": context_string,
-        "entities": [
-            {
-                "id": i,
-                "entity_name": n.get("entity_name", "UNKNOWN"),
-                "entity_type": n.get("entity_type", "UNKNOWN"),
-                "description": n.get("description", "UNKNOWN"),
-                "additional_properties": n.get("additional_properties", "UNKNOWN"),
-                "rank": n.get("rank", 0),
-            }
-            for i, n in enumerate(use_entities)
-        ],
-        "hyperedges": [
-            {
-                "id": i,
-                "entity_set": e.get("id_set", e.get("src_tgt", [])),
-                "description": e.get("description", "UNKNOWN"),
-                "keywords": e.get("keywords", "UNKNOWN"),
-                "weight": e.get("weight", 0.0),
-                "rank": e.get("rank", 0),
-            }
-            for i, e in enumerate(clean_edges)
-        ],
-        "text_units": [{"id": i, "content": t.get("content", "")} for i, t in enumerate(use_text_units)],
-        "edge_datas": clean_edges,
-        "audit_scores": scores,
-    }
-

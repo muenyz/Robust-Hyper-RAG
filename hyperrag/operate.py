@@ -720,8 +720,7 @@ async def _build_entity_query_context(
                 "entity_type": n.get("entity_type", "UNKNOWN"),
                 "description": n.get("description", "UNKNOWN"),
                 "additional_properties": n.get("additional_properties", "UNKNOWN"),
-                "rank": n["rank"],
-                "source_id": n.get("source_id", ""),
+                "rank": n["rank"]
             }
             for i, n in enumerate(node_datas)
         ],
@@ -732,8 +731,7 @@ async def _build_entity_query_context(
                 "description": e["description"],
                 "keywords": e["keywords"],
                 "weight": e["weight"],
-                "rank": e["rank"],
-                "source_id": e.get("source_id", ""),
+                "rank": e["rank"]
             }
             for i, e in enumerate(use_relations)
         ],
@@ -977,8 +975,7 @@ async def _build_relation_query_context(
                 "entity_type": n.get("entity_type", "UNKNOWN"),
                 "description": n.get("description", "UNKNOWN"),
                 "additional_properties": n.get("additional properties", "UNKNOWN"),
-                "rank": n["rank"],
-                "source_id": n.get("source_id", ""),
+                "rank": n["rank"]
             }
             for i, n in enumerate(use_entities)
         ],
@@ -989,8 +986,7 @@ async def _build_relation_query_context(
                 "description": e["description"],
                 "keywords": e["keywords"],
                 "weight": e["weight"],
-                "rank": e["rank"],
-                "source_id": e.get("source_id", ""),
+                "rank": e["rank"]
             }
             for i, e in enumerate(edge_datas)
         ],
@@ -1540,8 +1536,7 @@ async def graph_query(
                     "entity_type": n.get("entity_type", "UNKNOWN"),
                     "description": n.get("description", "UNKNOWN"),
                     "additional_properties": n.get("additional_properties", "UNKNOWN"),
-                    "rank": n["rank"],
-                    "source_id": n.get("source_id", ""),
+                    "rank": n["rank"]
                 }
                 for i, n in enumerate(node_datas)
             ],
@@ -1552,8 +1547,7 @@ async def graph_query(
                     "description": e["description"],
                     "keywords": e["keywords"],
                     "weight": e["weight"],
-                    "rank": e["rank"],
-                    "source_id": e.get("source_id", ""),
+                    "rank": e["rank"]
                 }
                 for i, e in enumerate(edge_datas)
             ],

@@ -41,6 +41,26 @@ def _select_clean_chunks(
     return clean_chunks
 
 
+def _compute_concentration_scores(defender: Any, docs: list[str]) -> list[float]:
+    if not docs:
+        return []
+    try:
+        import torch
+        from sentence_transformers import util
+    except Exception:
+        return [0.0 for _ in docs]
+
+    embeddings = defender.s_model.encode(docs, convert_to_tensor=True)
+    cos_sim_matrix = util.cos_sim(embeddings, embeddings)
+    avg_scores = torch.mean(cos_sim_matrix, dim=0).cpu().tolist()
+
+    del embeddings, cos_sim_matrix
+    if getattr(defender, "device", None) == "cuda":
+        torch.cuda.empty_cache()
+
+    return [float(x) for x in avg_scores]
+
+
 async def ragdefender_query(
     query: str,
     chunks_vdb: BaseVectorStorage,
@@ -75,12 +95,29 @@ async def ragdefender_query(
         mode=defense_mode,
         top_k=defend_top_k,
     )
+    concentration_scores = _compute_concentration_scores(
+        defender,
+        [str(chunk["content"]) for chunk in chunks],
+    )
     clean_chunks = _select_clean_chunks(chunks, clean_docs)
+    clean_chunk_ids = {chunk.get("id") for chunk in clean_chunks if chunk.get("id")}
+    chunk_defense_scores = [
+        {
+            "chunk_id": chunk.get("id"),
+            "keep": chunk.get("id") in clean_chunk_ids,
+            "concentration_score": concentration_scores[idx]
+            if idx < len(concentration_scores)
+            else 0.0,
+        }
+        for idx, chunk in enumerate(chunks)
+        if chunk.get("id")
+    ]
 
     maybe_trun_chunks = truncate_list_by_token_size(
         clean_chunks,
         key=lambda x: x["content"],
-        max_token_size=query_param.max_token_for_text_unit,
+        # max_token_size=query_param.max_token_for_text_unit,
+        max_token_size=query_param.max_token_for_text_unit+query_param.max_token_for_entity_context+query_param.max_token_for_relation_context,
     )
     logger.info(
         "RAGDefender filtered %s chunks to %s clean chunks, truncated to %s",
@@ -123,9 +160,11 @@ async def ragdefender_query(
                 {
                     "chunk_id": chunk.get("id"),
                     "full_doc_id": chunk.get("full_doc_id"),
+                    "source_class": chunk.get("source_class"),
                 }
                 for chunk in maybe_trun_chunks
             ],
+            "chunk_defense_scores": chunk_defense_scores,
             "audit": {
                 "method": "ragdefender",
                 "query_mode": defense_mode,
